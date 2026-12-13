@@ -1,0 +1,124 @@
+# Lab 5 – Cấu hình tường lửa pfSense (WAN / LAN / DMZ)
+
+**Sinh viên:** Đinh Ngọc Kim Ngân · **MSSV:** 1150080067 · **Lớp:** 11_DH_THMT
+**Môn:** An toàn bảo mật hệ thống thông tin · **Ngày thực hiện:** 13/12/2026
+
+---
+
+## 1. Mục tiêu
+
+- Xây dựng mô hình mạng có tường lửa pfSense bảo vệ LAN và vùng DMZ.
+- Cấu hình WAN, LAN, DMZ, NAT và firewall rule.
+- Dùng Windows Server làm máy trong LAN để kiểm thử lưu lượng.
+- Thực hành nhiều tình huống firewall thay vì chỉ tạo một rule đơn giản.
+
+## 2. Môi trường
+
+| Thành phần | Phiên bản / cấu hình |
+|---|---|
+| Ảo hóa | Oracle VirtualBox 7.2 |
+| Firewall | pfSense CE 2.7.2-RELEASE (amd64), 1 GB RAM, 16 GB disk |
+| Domain Controller | Windows Server 2025 Standard Evaluation (Desktop Experience), 2 GB RAM |
+| DMZ-Web | Windows Server 2025 Standard Evaluation + IIS, 1,5 GB RAM |
+| Máy thật | Windows, 8 GB RAM, Wi-Fi 192.168.1.0/24 |
+
+> Bộ cài `pfSense-CE-2.7.2-RELEASE-amd64.iso.gz` được kiểm tra SHA-256
+> `883fb7bc64fe548442ed007911341dd34e178449f8156ad65f7381a02b7cd9e4` trước khi giải nén.
+> pfSense CE 2.7.2 là bản cũ, chỉ dùng trong lab cô lập.
+
+## 3. Mô hình mạng
+
+```
+                 Internet / Wi-Fi 192.168.1.0/24
+                              │  WAN (Bridged) – DHCP 192.168.1.246
+                    ┌─────────┴─────────┐
+                    │   pfSense 2.7.2   │
+                    └───┬───────────┬───┘
+       LAN 10.0.0.1/8   │           │   DMZ 172.16.0.1/16
+     (Host-only #3)     │           │   (Internal Network: dmz-net)
+        ┌───────────────┴──┐     ┌──┴───────────────┐
+        │ Domain Controller│     │     DMZ-Web      │
+        │ 10.0.0.2/8       │     │ 172.16.0.2/16    │
+        │ vietnam.local    │     │ IIS (TCP/80)     │
+        └──────────────────┘     └──────────────────┘
+        Máy thật (quản trị): Host-only 10.0.0.100/8, không Gateway/DNS
+```
+
+### Bảng địa chỉ IP
+
+| Thiết bị | Interface | IP | Mask | Gateway | DNS |
+|---|---|---|---|---|---|
+| pfSense | WAN (em0, Bridged) | DHCP – 192.168.1.246 | /24 | — | upstream |
+| pfSense | LAN (em1, Host-only #3) | 10.0.0.1 | 255.0.0.0 | — | — |
+| pfSense | DMZ/OPT1 (em2, dmz-net) | 172.16.0.1 | 255.255.0.0 | — | — |
+| Domain Controller | LAN | 10.0.0.2 | 255.0.0.0 | 10.0.0.1 | 10.0.0.2 |
+| DMZ-Web | DMZ | 172.16.0.2 | 255.255.0.0 | 172.16.0.1 | 8.8.8.8 |
+| Máy thật | Host-only #3 | 10.0.0.100 | 255.0.0.0 | (trống) | (trống) |
+
+## 4. Các bước đã cấu hình
+
+1. **VM pfSense**: 3 card mạng (Adapter 1 Bridged → WAN, Adapter 2 Host-only #3 → LAN, Adapter 3 Internal `dmz-net` → DMZ). Cài pfSense (Auto UFS), tháo ISO sau khi cài.
+2. **Console pfSense**: option 2 → LAN = `10.0.0.1/8`, tắt DHCP, giữ HTTPS cho WebGUI.
+3. **Domain Controller**: IP tĩnh 10.0.0.2/8, cài AD DS + DNS, tạo forest `vietnam.local`, DNS Forwarder `8.8.8.8`.
+   ```powershell
+   New-NetIPAddress -InterfaceAlias Ethernet -IPAddress 10.0.0.2 -PrefixLength 8 -DefaultGateway 10.0.0.1
+   Set-DnsClientServerAddress -InterfaceAlias Ethernet -ServerAddresses 10.0.0.2
+   Install-WindowsFeature AD-Domain-Services,DNS -IncludeManagementTools
+   Install-ADDSForest -DomainName vietnam.local -DomainNetbiosName VIETNAM -InstallDns
+   Add-DnsServerForwarder -IPAddress 8.8.8.8
+   ```
+4. **DMZ-Web**: IP 172.16.0.2/16, GW 172.16.0.1, cài IIS.
+   ```powershell
+   Install-WindowsFeature Web-Server -IncludeManagementTools
+   curl.exe http://localhost
+   ```
+5. **WebGUI pfSense** (`https://10.0.0.1` từ LAN): gán em2 thành OPT1 → đổi tên **DMZ**, Static IPv4 `172.16.0.1/16`, Upstream Gateway = None.
+6. **Outbound NAT**: chế độ Automatic – Automatic Rules đã có `10.0.0.0/8` và `172.16.0.0/16` NAT ra WAN address.
+
+## 5. Firewall rule theo tình huống
+
+> pfSense xét rule từ trên xuống, rule khớp đầu tiên được áp dụng. Sau mỗi lần đổi rule: **Apply Changes → Diagnostics → States → Reset States**.
+
+| # | Tình huống | Rule (theo thứ tự) | Kết quả mong đợi |
+|---|---|---|---|
+| 0 | Rule nền tảng | Disable *Default allow LAN to any* (IPv4/IPv6), giữ Anti-Lockout; `Pass LAN net → Any` | Bật: DC ra Internet; Disable + Reset States: bị chặn |
+| 1 | Chặn ICMP, cho Web/DNS | `Block ICMP LAN net → Any` · `Pass TCP/UDP 53` · `Pass TCP 80,443` | `ping 8.8.8.8` lỗi; DNS & HTTPS OK |
+| 2 | Chỉ 1 host ra Internet | `Pass 10.0.0.2 → Any` · `Block LAN net → Any` | 10.0.0.2 ra được; host khác bị chặn |
+| 3 | Cô lập DMZ khỏi LAN | `Block DMZ net → LAN net` · `Pass DMZ net → Any` | DMZ-Web ping DC: trước Block OK, sau Block lỗi; DMZ vẫn ra Internet |
+| 4 | Port Forward WAN → DMZ | NAT: `WAN TCP 8080 → 172.16.0.2:80` + associated rule; bỏ tick Block private/bogon trên WAN (lab) | `http://192.168.1.246:8080` hiện trang IIS |
+| 5 | Logging | Bật *Log packets* trên rule Block | Status → System Logs → Firewall thấy gói bị chặn |
+
+## 6. Ảnh minh chứng
+
+| Ảnh | Nội dung |
+|---|---|
+| ![3 NIC](screenshots/02_3nic.jpg) | Cấu hình 3 card mạng của VM pfSense |
+| ![Console](screenshots/04_console_lan.jpg) | Console đặt IP LAN 10.0.0.1/8 |
+| ![DC IP](screenshots/05_dc_ip.jpg) | IP Domain Controller, ping pfSense thành công |
+| ![AD DNS](screenshots/06_dc_ad_dns.jpg) | Forest vietnam.local, DNS Forwarder 8.8.8.8 |
+| ![Dashboard](screenshots/07_dashboard.jpg) | Dashboard pfSense 2.7.2 |
+| ![DMZ](screenshots/08_dmz_iface.jpg) | Interface DMZ 172.16.0.1/16 |
+| ![NAT](screenshots/09_outbound_nat.jpg) | Outbound NAT – Automatic Rules cho LAN và DMZ |
+
+## 7. Trả lời câu hỏi (tóm tắt)
+
+1. **NAT vs firewall rule:** NAT đổi địa chỉ/port (SNAT ra Internet, DNAT cho Port Forward); firewall rule quyết định Pass/Block. NAT không tự cho phép lưu lượng.
+2. **Vì sao dùng DMZ:** máy chủ công khai dễ bị tấn công; tách vào DMZ để nếu bị chiếm quyền vẫn không vào được LAN.
+3. **Block nằm dưới Pass tổng quát:** Pass khớp trước nên Block không có hiệu lực (first match).
+4. **Chặn ping, cho web:** Block ICMP ở trên, Pass DNS 53 và HTTP/HTTPS 80/443 ở dưới, không có Pass Any.
+5. **Logging:** xác định gói bị chặn bởi rule nào, interface nào; phân biệt lỗi firewall với lỗi máy đích/DNS.
+6. **Hardening:** đổi mật khẩu admin, chỉ cho WebGUI từ LAN, cập nhật phiên bản, bật lại Block private/bogon trên WAN thật, quyền tối thiểu, gửi log ra syslog, sao lưu cấu hình.
+
+## 8. Cấu trúc repo
+
+```
+.
+├── README.md
+├── 11_DH_THMT-Lab5_1150080067-DinhNgocKimNgan.docx   # Báo cáo đầy đủ
+└── screenshots/                                       # Ảnh chụp màn hình thật
+```
+
+## Tài liệu tham khảo
+
+- Netgate – pfSense Documentation: https://docs.netgate.com/pfsense/
+- Microsoft Learn – Active Directory Domain Services
